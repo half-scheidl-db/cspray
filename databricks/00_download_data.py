@@ -29,7 +29,8 @@ spark.sql(f"CREATE VOLUME IF NOT EXISTS {CATALOG}.{SCHEMA}.raw_h5ad")
 
 # COMMAND ----------
 
-SERVERLESS = False
+# DBTITLE 1,Cell 5
+SERVERLESS = True
 
 if not SERVERLESS:
   CORES_PER_WORKER = 4 # YOULL NEED TO SET THIS
@@ -44,6 +45,7 @@ print(CORES)
 
 # COMMAND ----------
 
+# DBTITLE 1,Cell 6
 import gget
 import cellxgene_census
 gget.setup("cellxgene")
@@ -62,8 +64,20 @@ df = gget.cellxgene(
     ]
 )
 
-sdf = spark.createDataFrame(df)
+import pyarrow as pa
+import pyarrow.parquet as pq
 
+# spark.createDataFrame(df) fails for large DataFrames in Spark Connect (Serverless)
+# because the entire DF is serialized into a gRPC protobuf message with a ~2 GB limit.
+# Workaround: write to a Volume via PyArrow (local I/O), then read back with Spark.
+temp_path = f'/Volumes/{CATALOG}/{SCHEMA}/raw_h5ad/temp_cellxgene.parquet'
+pq.write_table(pa.Table.from_pandas(df), temp_path)
+
+sdf = spark.read.parquet(temp_path)
+display(sdf)
+sdf.write.format("delta").mode('overwrite').saveAsTable(f'{CATALOG}.{SCHEMA}.cellxgene')
+
+sdf = spark.table(f'{CATALOG}.{SCHEMA}.cellxgene')
 sdf_count = sdf.groupBy('dataset_id').count().sort('count', ascending=False)
 sdf_count.write.format("delta").mode('overwrite').saveAsTable(f'{CATALOG}.{SCHEMA}.cellxgene_cell_counts')
 sdf_count = spark.table(f'{CATALOG}.{SCHEMA}.cellxgene_cell_counts')
@@ -71,6 +85,7 @@ sdf_count = spark.table(f'{CATALOG}.{SCHEMA}.cellxgene_cell_counts')
 
 # COMMAND ----------
 
+# DBTITLE 1,Cell 7
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
 from pyspark.sql import Window
@@ -88,6 +103,7 @@ dataset_id_sdf.count()
 
 # COMMAND ----------
 
+# DBTITLE 1,Cell 9
 import gget
 import cellxgene_census
 gget.setup("cellxgene")
@@ -95,7 +111,7 @@ gget.setup("cellxgene")
 if NUMBER_OF_NODES > 0:
   dataset_id_sdf = dataset_id_sdf.coalesce(1).repartition(CORES)
 
-@F.udf(returnType=T.BooleanType())
+@F.udf(returnType=T.StringType())
 def download_czi_hd5_to_volume(d_id):
     try:
         cellxgene_census.download_source_h5ad(
@@ -104,9 +120,9 @@ def download_czi_hd5_to_volume(d_id):
             census_version = CENSUS_VERSION,
             progress_bar=False,
         )
-        output = True
-    except:
-        output = False
+        output = "Success"
+    except Exception as e:
+        output = "Error! " + str(e)
     return output
 
 dataset_id_sdf = dataset_id_sdf.withColumn(
